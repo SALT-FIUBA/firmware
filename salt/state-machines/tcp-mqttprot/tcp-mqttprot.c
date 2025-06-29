@@ -122,6 +122,7 @@ RKH_END_TRANS_TABLE
 RKH_CREATE_BASIC_STATE(Client_WaitToUse1, NULL, NULL, &Client_Connected, NULL);
 RKH_CREATE_TRANS_TABLE(Client_WaitToUse1)
                 RKH_TRREG(evUnlocked, NULL, publish, &Client_WaitToPublish),
+                // TODO: REPEATED EVENT WITH NO EFFECT
                 RKH_TRREG(evUnlocked, NULL, NULL, &Client_WaitToPublish),
 RKH_END_TRANS_TABLE
 

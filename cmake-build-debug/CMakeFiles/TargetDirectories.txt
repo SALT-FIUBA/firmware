@@ -1,3 +1,0 @@
-/home/nando-toshiba/Desktop/salt/firmware/cmake-build-debug/CMakeFiles/NUCLEO-F429ZI.elf.dir
-/home/nando-toshiba/Desktop/salt/firmware/cmake-build-debug/CMakeFiles/edit_cache.dir
-/home/nando-toshiba/Desktop/salt/firmware/cmake-build-debug/CMakeFiles/rebuild_cache.dir
