@@ -1164,7 +1164,6 @@ void simulate_velocity(void) {
     const RKH_ST_T * LogicVel_Hasler_Ptr = RKH_UPCAST(const RKH_ST_T, &LogicVel_Hasler);
     const RKH_ST_T * LogicVel_External_Ptr = RKH_UPCAST(const RKH_ST_T, &LogicVel_External);
     const RKH_ST_T * LogicVel_GPS_Ptr = RKH_UPCAST(const RKH_ST_T, &LogicVel_GPS);
-    const RKH_ST_T * LogicVel_Missing_Ptr = RKH_UPCAST(const RKH_ST_T, &LogicVel_Missing);
 
 
     if (current_state == LogicVel_Hasler_Ptr) {
@@ -1174,6 +1173,7 @@ void simulate_velocity(void) {
     } else if (current_state == LogicVel_GPS_Ptr) {
         simulate_velGps();  // Ask GPS
     } else {  // LogicVel_Missing: Try random recovery
+
         int rand_source = rand() % 3;
         switch (rand_source) {
         case 0: simulate_velHasler(); break;

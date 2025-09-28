@@ -52,11 +52,14 @@
 
 #include "wolfssl-tcp-conmgr.h"
 
+#include "stm32f4xx_nucleo_144.h"
 
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+TIM_HandleTypeDef htim2;
+static int blink_remaining = 0;
 
 /* USER CODE END PTD */
 
@@ -130,10 +133,18 @@ PUTCHAR_PROTOTYPE
     HAL_UART_Transmit(&huart3, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
     return ch;
 }
+
+static void MX_TIM2_Init(void);
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+void TIM2_IRQHandler(void)
+{
+    HAL_TIM_IRQHandler(&htim2);
+}
+
 
 static void onAnInCb(){
     if(!initEnd) {
@@ -210,6 +221,17 @@ void onMQTTCb(void **state, struct mqttc_response_publish *publish) {
     printf("Received publish('%s'): %.*s\n", topic_name,
            (int)publish->application_message_size, (const char*)publish->application_message);
     */
+
+
+    // initiate 5-second blink sequence when an MQTT message is received.
+    if (blink_remaining == 0)
+    {
+        BSP_LED_On(LED_GREEN);
+        blink_remaining = 10; // 10 toggles = 5 seconds
+        __HAL_TIM_CLEAR_FLAG((&htim2), TIM_FLAG_UPDATE);
+        HAL_TIM_Base_Start_IT(&htim2);
+    }
+
 
     if(!initEnd){
         return;
@@ -350,6 +372,9 @@ void EXTI15_10_IRQHandler(void) {
     }
 }
 
+
+
+
 /* USER CODE END 0 */
 
 /**
@@ -376,6 +401,7 @@ int main(void)
 
   /* USER CODE BEGIN SysInit */
   SaltEnableButton();
+
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -385,7 +411,12 @@ int main(void)
   MX_SPI1_Init();
   MX_LWIP_Init();
   MX_RNG_Init();
+
   /* USER CODE BEGIN 2 */
+    BSP_LED_Init(LED_GREEN);
+    BSP_LED_Init(LED_BLUE);
+    BSP_LED_Init(LED_RED);
+
     /* Initialize RKH framework */
     rkh_fwk_init();
     rkh_dynEvt_init();
@@ -486,6 +517,56 @@ void SystemClock_Config(void)
 
 /* USER CODE BEGIN 4 */
 
+/*  HAL_TIM_PeriodElapsedCallback
+ * called every 500 ms when TIM2 generates an interrupt.
+ * it toggles the LED and manages the blink sequence.
+ */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM2) {
+        BSP_LED_Toggle(LED_GREEN);
+        blink_remaining--;
+        if (blink_remaining <= 0) {
+            HAL_TIM_Base_Stop_IT(&htim2);
+            BSP_LED_Off(LED_GREEN);
+        }
+    }
+}
+
+
+/*
+ *  MX_TIM2_Init: configures TIM2 to generate interrupts every 500 ms,
+ *  enabling non-blocking timing for LED blinking.
+ */
+static void MX_TIM2_Init(void)
+{
+    TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+
+    htim2.Instance = TIM2;
+    htim2.Init.Prescaler = 83;
+    htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim2.Init.Period = 49999;
+    htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+    if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+void HAL_TIM_Base_MspInit(TIM_HandleTypeDef * tim_baseHandle)
+{
+    if (tim_baseHandle->Instance == TIM2) {
+        __HAL_RCC_TIM2_CLK_ENABLE();
+        HAL_NVIC_SetPriority(TIM2_IRQn, 0, 0);
+        HAL_NVIC_EnableIRQ(TIM2_IRQn);
+    }
+}
 /* USER CODE END 4 */
 
 /**

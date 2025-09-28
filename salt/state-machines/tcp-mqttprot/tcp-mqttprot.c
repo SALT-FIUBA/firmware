@@ -424,7 +424,7 @@ brokerConnect(TCP_MQTTProt *const me, RKH_EVT_T *pe)
     mqttc_connect(&me->mqttc_client,
                                me->config->clientId,
                                NULL, NULL, 0,
-                               "nucleo144_client", "Nucleo144", MQTT_CONNECT_CLEAN_SESSION,
+                               "tasmota", "Password123", MQTT_CONNECT_CLEAN_SESSION,
                                me->config->keepAlive);
  //   printf("mqttc_connect %d %s \n", mqtt_error, mqttc_error_str(mqtt_error));
 
