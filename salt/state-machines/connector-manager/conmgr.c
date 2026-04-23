@@ -1052,7 +1052,9 @@ static void
 waitRetryConnEntry(ConMgr *const me)
 {
     rui32_t delayMs;
+    rui32_t jitterMs;
     rui8_t exp = me->connectBackoffCount;
+    rui8_t imeiSeed;
 
     /* Cap exponent to prevent uint32 overflow (5000 << 6 = 320 000 < 2^32) */
     if (exp > 6u)
@@ -1060,6 +1062,17 @@ waitRetryConnEntry(ConMgr *const me)
     delayMs = (rui32_t)CONNECT_BACKOFF_BASE_MS << exp;
     if (delayMs > (rui32_t)CONNECT_BACKOFF_MAX_MS)
         delayMs = (rui32_t)CONNECT_BACKOFF_MAX_MS;
+
+    /* Deterministic per-device jitter derived from IMEI last two bytes.
+     * Spreads reconnect attempts across devices to avoid thundering herd.
+     * Result: 0 .. CONNECT_BACKOFF_JITTER_MAX_MS ms, unique per device. */
+    imeiSeed = (rui8_t)me->Imei[IMEI_LENGTH - 1]
+               ^ (rui8_t)me->Imei[IMEI_LENGTH - 2]
+               ^ (rui8_t)me->connectBackoffCount;
+    jitterMs = ((rui32_t)imeiSeed * 19u + (rui32_t)me->connectBackoffCount * 37u)
+               % (CONNECT_BACKOFF_JITTER_MAX_MS + 1u);
+    delayMs += jitterMs;
+
     ++me->connectBackoffCount;
 
     RKH_SET_STATIC_EVENT(&e_tout, evTimeout);

@@ -72,6 +72,14 @@ extern "C" {
 #define CONNECT_BACKOFF_MAX_MS      60000u
 
 /**
+ * Maximum jitter (ms) added to the backoff delay to spread reconnection
+ * attempts across devices and avoid thundering herd on the broker.
+ * The actual jitter per device is derived from the IMEI, so it is
+ * deterministic but unique per unit.
+ */
+#define CONNECT_BACKOFF_JITTER_MAX_MS   2500u
+
+/**
  * Specifies a time delay between server close and reopen.
  */
 #define REOPEN_DELAY        RKH_TIME_MS(5000)
