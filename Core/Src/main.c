@@ -99,9 +99,22 @@ void SaltEnableButton(void);
 
 /* USER CODE BEGIN PV */
 static rbool_t initEnd = false;
+
+/* True once the state machines are activated; the SysTick handler must not post events to them before that */
+int salt_init_done(void)
+{
+    return initEnd ? 1 : 0;
+}
 static rbool_t pwrCorrect = false;
 
-static CmdEvt e_saltCmd;
+/*
+ * Remote commands: several MQTT messages can arrive in the same mqttc_sync() and the logic
+ * state machine consumes them later from its queue, so each command needs its own event
+ * (a single shared event was overwritten and only the last command was applied).
+ */
+#define SALT_CMD_POOL_SIZE  8
+static CmdEvt e_saltCmdPool[SALT_CMD_POOL_SIZE];
+static uint8_t e_saltCmdNext;
 
 extern struct netif gnetif;
 static TCP_MQTTProtCfg mqttProtCfg;
@@ -213,14 +226,17 @@ void onMQTTCb(void **state, struct mqttc_response_publish *publish) {
     sprintf(dump1, "MQTT topic: %.*p", MIN(publish->topic_name_size,200), &publish->topic_name);
     sprintf(dump2, "MQTT data: %.*p", MIN((int) publish->application_message_size,200), &publish->application_message);
 
+    CmdEvt * e_saltCmd = &e_saltCmdPool[e_saltCmdNext];
+
     int result = saltCmdParse(
         (char *) publish->application_message,
         publish->application_message_size,
-        &(e_saltCmd.cmd)
+        &(e_saltCmd->cmd)
     );
 
     if (result > 0){
-        RKH_SMA_POST_FIFO(logic, RKH_UPCAST(RKH_EVT_T, &e_saltCmd), 0);
+        e_saltCmdNext = (e_saltCmdNext + 1) % SALT_CMD_POOL_SIZE;
+        RKH_SMA_POST_FIFO(logic, RKH_UPCAST(RKH_EVT_T, e_saltCmd), 0);
     }
 }
 
@@ -260,7 +276,9 @@ saltConfig(void)
 
     /* RKH */
 
-    RKH_SET_STATIC_EVENT(RKH_UPCAST(RKH_EVT_T, &e_saltCmd), evSaltCmd);
+    for (int i = 0; i < SALT_CMD_POOL_SIZE; i++) {
+        RKH_SET_STATIC_EVENT(RKH_UPCAST(RKH_EVT_T, &e_saltCmdPool[i]), evSaltCmd);
+    }
 
     /* Inicializacion SALT */
 
@@ -396,6 +414,16 @@ int main(void)
     rkh_fwk_registerEvtPool(evPool0Sto, SIZEOF_EP0STO, SIZEOF_EP0_BLOCK);
     rkh_fwk_registerEvtPool(evPool3Sto, SIZEOF_EP3STO, SIZEOF_EP3_BLOCK); //    TcpSendEvt
 
+    /* Reset cause (tells a watchdog reset apart from a power-on or button reset) */
+    printf("\nReset cause:%s%s%s%s%s%s\n",
+           __HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST) ? " IWDG" : "",
+           __HAL_RCC_GET_FLAG(RCC_FLAG_WWDGRST) ? " WWDG" : "",
+           __HAL_RCC_GET_FLAG(RCC_FLAG_SFTRST) ? " SOFTWARE" : "",
+           __HAL_RCC_GET_FLAG(RCC_FLAG_PORRST) ? " POWER-ON" : "",
+           __HAL_RCC_GET_FLAG(RCC_FLAG_PINRST) ? " PIN(NRST)" : "",
+           __HAL_RCC_GET_FLAG(RCC_FLAG_BORRST) ? " BROWN-OUT" : "");
+    __HAL_RCC_CLEAR_RESET_FLAGS();
+
     /* Wait for network interface to be up */
     printf("\n --------------------------------------------------------- \n");
     printf("Waiting for network interface...\n");
@@ -416,7 +444,7 @@ int main(void)
 
     mqttProtCfg.publishTime = 5;
     mqttProtCfg.syncTime = 4;
-    mqttProtCfg.keepAlive = 400;
+    mqttProtCfg.keepAlive = 10;   /* secs; the broker publishes the LWT after 1.5 x keepAlive without traffic (was 400) */
     mqttProtCfg.qos = 1;
     strcpy(mqttProtCfg.clientId, MQTT_CLIENT_ID);
     strcpy(mqttProtCfg.stateTopic, MQTT_STATE_TOPIC);
@@ -437,6 +465,17 @@ int main(void)
     RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Open), NULL);
 
     initEnd = true;
+
+#ifdef SALT_ENABLE_IWDG
+    /* Independent watchdog as a safety net (refreshed in rkh_hook_idle): ~8 s timeout (LSI 32 kHz / 64, 4000 counts) */
+    IWDG->KR = 0xCCCC;      /* start (this also starts the LSI: the PR/RLR update flags only clear once it runs) */
+    IWDG->KR = 0x5555;      /* unlock PR and RLR */
+    IWDG->PR = 0x04;
+    IWDG->RLR = 4000;
+    for (volatile uint32_t wait = 0; (IWDG->SR != 0) && (wait < 1000000u); wait++) {}
+    IWDG->KR = 0xAAAA;      /* load the new reload value */
+    __HAL_DBGMCU_FREEZE_IWDG();  /* do not count while the debugger halts the core */
+#endif
 
     rkh_fwk_enter();
     return 0;

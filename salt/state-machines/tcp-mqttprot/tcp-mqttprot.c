@@ -45,6 +45,7 @@ static void publish(TCP_MQTTProt *const me, RKH_EVT_T *pe);
 
 
 static void processReceivedData(TCP_MQTTProt *const me, RKH_EVT_T *pe);
+static void requestReconnect(TCP_MQTTProt *const me, RKH_EVT_T *pe);
 
 /*
  * TODO
@@ -105,10 +106,10 @@ RKH_CREATE_TRANS_TABLE(Client_AwaitingAck)
                 RKH_TRREG(evConnAccepted, NULL, NULL, &Client_WaitToPublish),
 
                 // CHECK: enAwaitingAck function
-                RKH_TRREG(evWaitConnectTout, NULL, NULL, &Client_Idle), // TODO: original Client_ConnectedFinal
+                RKH_TRREG(evWaitConnectTout, NULL, requestReconnect, &Client_Idle), // TODO: original Client_ConnectedFinal
 
                 // TODO: as in evConnAccepted, it resolves to post evConnRefused on the connack_response_callback function
-                RKH_TRREG(evConnRefused, NULL, NULL, &Client_Idle), // TODO: original Client_ConnectedFinal
+                RKH_TRREG(evConnRefused, NULL, requestReconnect, &Client_Idle), // TODO: original Client_ConnectedFinal
 RKH_END_TRANS_TABLE
 
 // TODO: take enWaitToPublish and exWaitToPublish from mqttProt.c
@@ -134,7 +135,7 @@ RKH_END_TRANS_TABLE
 RKH_CREATE_CHOICE_STATE(Client_C7);
 RKH_CREATE_BRANCH_TABLE(Client_C7)
                 RKH_BRANCH(isConnectOk, NULL, &Client_AwaitingAck),
-                RKH_BRANCH(ELSE,        NULL, &Client_Idle), // TODO: original Client_ConnectedFinal
+                RKH_BRANCH(ELSE,        requestReconnect, &Client_Idle), // TODO: original Client_ConnectedFinal
 RKH_END_BRANCH_TABLE
 
 RKH_CREATE_CHOICE_STATE(Client_C15);
@@ -219,6 +220,7 @@ static RKH_ROM_STATIC_EVENT(evDeactivateObj, evDeactivate);
 static RKH_ROM_STATIC_EVENT(evConnAcceptedObj, evConnAccepted);
 static RKH_ROM_STATIC_EVENT(evUnlockedObj, evUnlocked);
 static RKH_ROM_STATIC_EVENT(evRestartObj, evRestart);
+static RKH_ROM_STATIC_EVENT(evErrorObj, evError);  /* asks the connection manager to reconnect */
 
 static RKH_ROM_STATIC_EVENT(e_Ok, evOk);
 
@@ -315,6 +317,47 @@ init(TCP_MQTTProt * const me, RKH_EVT_T *pe)
 
 
 /* ............................ Effect actions ............................. */
+/*
+ * A socket-level error is permanent for the MQTT-C client (the error is sticky):
+ * the connection has to be rebuilt, so the connection manager is asked to reconnect.
+ */
+static rbool_t
+isFatalMqttError(enum MQTTErrors err)
+{
+    return (err == MQTT_ERROR_SOCKET_ERROR || err == MQTT_ERROR_CONNECTION_CLOSED);
+}
+
+static void
+requestReconnect(TCP_MQTTProt *const me, RKH_EVT_T *pe)
+{
+    (void)pe;
+    printf("MQTT connection failed, requesting reconnection\n");
+    RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &evErrorObj), me);
+}
+
+/* Publishes the device status. It is retained, so that a subscriber never sees a stale 'offline' (LWT) of a connected device. */
+static void
+publishStatus(TCP_MQTTProt *const me)
+{
+    AppData statusAppMsg;
+    rui16_t pubStatusTime = 0;
+
+    pubStatusTime = serialize_device_status(&statusAppMsg);
+    (void)pubStatusTime;
+
+    me->operRes = mqttc_publish(&me->mqttc_client,
+                                me->config->statusTopic,  // Use new config field
+                                statusAppMsg.data,
+                                statusAppMsg.size,
+                                ((me->config->qos << 1) & 0x06) | 0x01);  /* retain */
+
+    if (me->operRes != MQTT_OK) {
+        printf("STATUS publish failed: %d\n", me->operRes);
+    } else {
+        printf("STATUS published successfully\n");
+    }
+}
+
 static void
 publish(TCP_MQTTProt *const me, RKH_EVT_T *pe)
 {
@@ -349,27 +392,11 @@ publish(TCP_MQTTProt *const me, RKH_EVT_T *pe)
     }
 
     //                                   STATUS MESSAGE
-    AppData statusAppMsg;
-    rui16_t pubStatusTime = 0;
+    publishStatus(me);
 
-    pubStatusTime = serialize_device_status(&statusAppMsg);
-    if (pubStatusTime != 0)
-    {
-            me->config->publishTime = pubTime;
+    if (isFatalMqttError(me->mqttc_client.error) || isFatalMqttError(me->operRes)) {
+        requestReconnect(me, pe);
     }
-
-    me->operRes = mqttc_publish(&me->mqttc_client,
-                                me->config->statusTopic,  // Use new config field
-                                statusAppMsg.data,
-                                statusAppMsg.size,
-                                (me->config->qos << 1) & 0x06);
-
-    if (me->operRes != MQTT_OK) {
-        printf("STATUS publish failed: %d\n", me->operRes);
-    } else {
-        printf("STATUS published successfully\n");
-    }
-
 }
 
 
@@ -381,6 +408,9 @@ static void processReceivedData(TCP_MQTTProt *const me, RKH_EVT_T *pe) {
 
     // Call mqttc_sync to process any received MQTT message
     enum MQTTErrors sync_error = mqttc_sync(&me->mqttc_client);
+    if (isFatalMqttError(sync_error) || isFatalMqttError(me->mqttc_client.error)) {
+        requestReconnect(me, pe);
+    }
 
     /*
     if (sync_error == MQTT_OK) {
@@ -433,7 +463,15 @@ static void
 enConnected(TCP_MQTTProt  * const me, RKH_EVT_T * pe) {
     //  printf("\n tcp-mqttprot | connected \n");
 
-    mqttc_sync(&me->mqttc_client);
+    /*
+     * No mqttc_sync() here. On a reconnection the client still holds the previous session
+     * (unacknowledged SUBSCRIBE / QoS1 PUBLISH): syncing it now retransmits those packets over
+     * the new TLS session before CONNECT, the broker drops the connection ("first packet not
+     * CONNECT") and the node loops forever. brokerConnect() re-initialises the client and syncs
+     * right after queuing CONNECT, so CONNECT is always the first packet of every session.
+     */
+    (void)me;
+    (void)pe;
 }
 
 static void
@@ -528,17 +566,22 @@ brokerConnect(TCP_MQTTProt *const me, RKH_EVT_T *pe)
                 me->config->discoveryEstablished = true;
             }
 
-            if (me->operRes == MQTT_OK) {
+        }
 
-                // NEW: Subscribe to commandTopic ONLY if discovery publish succeeded
-                mqtt_error = mqttc_subscribe(&me->mqttc_client, me->config->commandTopic, 2);  // QoS=2 as in original
-                if (mqtt_error != MQTT_OK) {
-                    printf("Subscribe to %s failed: %d %s\n", me->config->commandTopic, mqtt_error, mqttc_error_str(mqtt_error));
-                    me->operRes = mqtt_error;  // Update for error handling
-                } else {
-                    printf("Subscribed successfully to %s\n", me->config->commandTopic);
-                }
+        // The session is clean: the subscription must be made on EVERY connection, not only the first one
+        if (me->operRes == MQTT_OK) {
+            mqtt_error = mqttc_subscribe(&me->mqttc_client, me->config->commandTopic, 2);  // QoS=2 as in original
+            if (mqtt_error != MQTT_OK) {
+                printf("Subscribe to %s failed: %d %s\n", me->config->commandTopic, mqtt_error, mqttc_error_str(mqtt_error));
+                me->operRes = mqtt_error;  // Update for error handling
+            } else {
+                printf("Subscribed successfully to %s\n", me->config->commandTopic);
             }
+        }
+
+        // Replace a retained 'offline' (LWT of a previous connection) right away
+        if (me->operRes == MQTT_OK) {
+            publishStatus(me);
         }
     }
 }

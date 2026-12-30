@@ -53,6 +53,7 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+int salt_init_done(void);
 
 /* USER CODE END EFP */
 

@@ -148,7 +148,7 @@ int saltCmdParse(char* json, size_t jsonSize, SaltCmd* result){
                 } else if(strncmp(MQTT_PARSE_PARAMETER_TIME_FE_HOLD, &(json[parameterTok->start]), parameterTok->end - parameterTok->start) == 0){
                     result->parameter = SALT_PARAMETER_TIME_FE_HOLD;
                 } else if(strncmp(MQTT_PARSE_PARAMETER_TIME_BLINK_ENABLE, &(json[parameterTok->start]), parameterTok->end - parameterTok->start) == 0){
-                    result->parameter = SALT_PARAMETER_TIME_BLINK_DISABLE;
+                    result->parameter = SALT_PARAMETER_TIME_BLINK_ENABLE;
                 } else if(strncmp(MQTT_PARSE_PARAMETER_TIME_BLINK_DISABLE, &(json[parameterTok->start]), parameterTok->end - parameterTok->start) == 0){
                     result->parameter = SALT_PARAMETER_TIME_BLINK_DISABLE;
                 } else if(strncmp(MQTT_PARSE_PARAMETER_PERIOD_BLINK, &(json[parameterTok->start]), parameterTok->end - parameterTok->start) == 0){

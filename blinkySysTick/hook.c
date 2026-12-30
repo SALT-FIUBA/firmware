@@ -108,9 +108,19 @@ rkh_hook_timetick(void)
 void
 rkh_hook_idle(void)             // called within critical section
 {
-    MX_LWIP_Process();
-    MX_LWIP_Process();
+    /*
+     * RKH calls this hook with interrupts disabled. lwIP processing may
+     * reconfigure the Ethernet MAC on a link change (HAL_ETH_Start/Stop), and
+     * the HAL waits there with HAL_Delay(), which needs the SysTick interrupt:
+     * with interrupts disabled the tick never advances and the firmware
+     * freezes. Enable interrupts before running lwIP.
+     */
     RKH_ENA_INTERRUPT();
+    MX_LWIP_Process();
+    MX_LWIP_Process();
+#ifdef SALT_ENABLE_IWDG
+    IWDG->KR = 0xAAAA;      /* refresh the independent watchdog */
+#endif
     RKH_TRC_FLUSH();
 
 }

@@ -195,7 +195,9 @@ void SysTick_Handler(void)
     static uint32_t tick_count = 0;
     tick_count++;
 
-    if (tick_count % 5000 == 0) {  // Every ~5s
+    /* Every ~5s, but only once the state machines are running: while main() still waits for the
+       Ethernet link the logic queue does not exist yet and posting to it fails an RKH assertion */
+    if (tick_count % 5000 == 0 && salt_init_done()) {
         simulate_velocity();
     }
 

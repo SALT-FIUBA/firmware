@@ -2,7 +2,9 @@
 #ifndef MQTT_CONFIGURATION_H
 #define MQTT_CONFIGURATION_H
 
-#define HIVE_MQ_CLUSTER_URL "29763578558a437bb804d48d7e8b4e01.s1.eu.hivemq.cloud"
+/* Local deployment: Mosquitto (kiot docker compose) on the Mac's USB LAN adapter (en5).
+ * HiveMQ Cloud: "29763578558a437bb804d48d7e8b4e01.s1.eu.hivemq.cloud" */
+#define HIVE_MQ_CLUSTER_URL "192.168.1.46"
 #define HIVE_MQ_CLUSTER_PORT 8883
 #define HIVE_MQ_USERNAME "nucleo144_client"
 #define HIVE_MQ_PASSWORD "Nucleo144"

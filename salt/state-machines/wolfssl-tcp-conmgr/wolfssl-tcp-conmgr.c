@@ -13,11 +13,18 @@
 #define SIZEOF_QDEFER   1
 #define TCP_RECONNECT_DELAY RKH_TIME_MS(5000) /* 5 seconds delay before reconnect */
 
+/* Reconnection policy: exponential backoff with a deterministic, per-device jitter */
+#define BACKOFF_BASE_MS     5000u   /* first retry after 5 s (+ jitter) */
+#define BACKOFF_MAX_MS      60000u  /* upper bound of the exponential part */
+#define BACKOFF_MAX_EXP     6u      /* bounds the shift: 5 s * 2^6 > cap */
+#define BACKOFF_JITTER_MOD  2501u   /* jitter in the range 0-2500 ms */
+
 /* ......................... Declares active object ........................ */
 
 /* ................... Declares states and pseudostates .................... */
 RKH_DCLR_BASIC_STATE WolfSslTcpConMgr_inactive, WolfSslTcpConMgr_connecting, WolfSslTcpConMgr_connected,
-                     WolfSslTcpConMgr_sending, WolfSslTcpConMgr_receiving, WolfSslTcpConMgr_handshaking;
+                     WolfSslTcpConMgr_sending, WolfSslTcpConMgr_receiving, WolfSslTcpConMgr_handshaking,
+                     WolfSslTcpConMgr_waitRetry;
 RKH_DCLR_COMP_STATE WolfSslTcpConMgr_active;
 RKH_DCLR_FINAL_STATE WolfSslTcpConMgr_activeFinal;
 
@@ -28,6 +35,7 @@ static void init(WolfSslTcpConMgr *const me, RKH_EVT_T *pe);
 static void open(WolfSslTcpConMgr *const me, RKH_EVT_T *pe);
 static void close(WolfSslTcpConMgr *const me, RKH_EVT_T *pe);
 static void tcp_conmgr_connect_attempt(WolfSslTcpConMgr *const me, RKH_EVT_T *pe);
+static void connLost(WolfSslTcpConMgr *const me, RKH_EVT_T *pe);
 
 // handshake prototypes
 static void startHandshake(WolfSslTcpConMgr *const me, RKH_EVT_T *pe);
@@ -40,10 +48,11 @@ static int lwip_recv(WOLFSSL *ssl, char *buf, int sz, void *ctx);
 static void socketOpen(WolfSslTcpConMgr *const me);
 static void socketConnected(WolfSslTcpConMgr *const me);
 static void enHandshaking(WolfSslTcpConMgr *const me);
+static void enWaitRetry(WolfSslTcpConMgr *const me);
 
 /* ......................... Declares exit actions ......................... */
-static void socketClose(WolfSslTcpConMgr *const me);
-static void socketClosed(WolfSslTcpConMgr *const me);
+static void exWaitRetry(WolfSslTcpConMgr *const me);
+static void connCleanup(WolfSslTcpConMgr *const me);
 
 static void handleHandshakeTimeout(WolfSslTcpConMgr *const me, RKH_EVT_T *pe);
 
@@ -59,13 +68,22 @@ RKH_CREATE_COMP_REGION_STATE(WolfSslTcpConMgr_active, NULL, NULL, RKH_ROOT,
                              RKH_NO_HISTORY, NULL, NULL, NULL, NULL);
 RKH_CREATE_TRANS_TABLE(WolfSslTcpConMgr_active)
                 RKH_TRREG(evClose, NULL, close, &WolfSslTcpConMgr_inactive),
-                RKH_TRREG(evError, NULL, close, &WolfSslTcpConMgr_inactive),
+                /* any failure (DNS, connect, TLS, peer close, MQTT error): clean up and retry with backoff */
+                RKH_TRREG(evError, NULL, connLost, &WolfSslTcpConMgr_waitRetry),
+                RKH_TRREG(evDisconnected, NULL, connLost, &WolfSslTcpConMgr_waitRetry),
+RKH_END_TRANS_TABLE
+
+RKH_CREATE_BASIC_STATE(WolfSslTcpConMgr_waitRetry, enWaitRetry, exWaitRetry, RKH_ROOT, NULL);
+RKH_CREATE_TRANS_TABLE(WolfSslTcpConMgr_waitRetry)
+                RKH_TRREG(evTimeout, NULL, NULL, &WolfSslTcpConMgr_active),
+                RKH_TRREG(evClose, NULL, NULL, &WolfSslTcpConMgr_inactive),
 RKH_END_TRANS_TABLE
 
 RKH_CREATE_BASIC_STATE(WolfSslTcpConMgr_connecting, socketOpen, NULL, &WolfSslTcpConMgr_active, NULL);
 RKH_CREATE_TRANS_TABLE(WolfSslTcpConMgr_connecting)
                 RKH_TRINT(evDnsResolved, NULL, tcp_conmgr_connect_attempt),  // Loop on resolve
                 RKH_TRREG(evConnected, NULL, startHandshake, &WolfSslTcpConMgr_handshaking),
+                RKH_TRREG(evTimeout, NULL, connLost, &WolfSslTcpConMgr_waitRetry),  // DNS or connect timeout
 RKH_END_TRANS_TABLE
 
 RKH_CREATE_BASIC_STATE(WolfSslTcpConMgr_handshaking, enHandshaking, NULL, &WolfSslTcpConMgr_active, NULL);
@@ -77,8 +95,7 @@ RKH_END_TRANS_TABLE
 
 RKH_CREATE_BASIC_STATE(WolfSslTcpConMgr_connected, socketConnected, NULL, &WolfSslTcpConMgr_active, NULL);
 RKH_CREATE_TRANS_TABLE(WolfSslTcpConMgr_connected)
-                RKH_TRREG(evClosed, NULL, NULL, &WolfSslTcpConMgr_connecting),
-                RKH_TRREG(evDisconnected, NULL, socketClosed, &WolfSslTcpConMgr_connecting),
+                RKH_TRREG(evClosed, NULL, connLost, &WolfSslTcpConMgr_waitRetry),
 RKH_END_TRANS_TABLE
 
 RKH_CREATE_BASIC_STATE(WolfSslTcpConMgr_sending, NULL, NULL, &WolfSslTcpConMgr_connected, NULL);
@@ -345,6 +362,7 @@ static void init(WolfSslTcpConMgr *const me, RKH_EVT_T *pe) {
     me->ssl = NULL;
     me->ssl_ctx = NULL;
     me->handshake_retries = 0;
+    me->backoff_count = 0;
 
     rkh_queue_init(&qDefer, (const void **)qDefer_sto, SIZEOF_QDEFER, CV(0));
 }
@@ -363,28 +381,36 @@ static void close(WolfSslTcpConMgr *const me, RKH_EVT_T *pe) {
     printf("close \n");
 
     (void)pe;
-    if (me->tpcb != NULL) {
-        tcp_close(me->tpcb);
-        me->tpcb = NULL;
-    }
+    connCleanup(me);
 }
 
+/*
+ * lwIP callbacks. The argument registered with tcp_arg() is the lwip_ssl_ctx_t,
+ * not the active object: the (single) connection manager is taken from its
+ * global pointer. Callbacks only record what happened and post an event; the
+ * resources are released by the state machine (connCleanup), never here.
+ */
 static void tcp_err_callback(void *arg, err_t err) {
     //  printf("tcp_err_callback \n");
 
-    WolfSslTcpConMgr *me = (WolfSslTcpConMgr *)arg;
-    //  printf("TCP error: %d\n", err);  // Common errors: -1 (ERR_ABRT aborted), -5 (ERR_RST reset), -11 (ERR_TIMEOUT)
-    socketClose(me);  // Cleanup resources
+    (void)arg;
+    WolfSslTcpConMgr *me = RKH_DOWNCAST(WolfSslTcpConMgr, wolfSslTcpConMgr);
 
-    RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Error), me);  // Post error event to trigger state transition
+    /* lwIP has already freed the pcb when it invokes this callback: forget it */
+    me->tpcb = NULL;
+    if (me->ssl_ctx != NULL) {
+        me->ssl_ctx->pcb = NULL;
+    }
+    printf("TCP error: %d\n", err);  // Common errors: -1 (ERR_ABRT aborted), -5 (ERR_RST reset), -11 (ERR_TIMEOUT)
+    RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Error), me);
 }
 
 static err_t tcp_poll_callback(void *arg, struct tcp_pcb *tpcb) {
     // printf("tcp_poll_callback \n");
 
-    WolfSslTcpConMgr *me = (WolfSslTcpConMgr *)arg;
+    (void)arg;
+    WolfSslTcpConMgr *me = RKH_DOWNCAST(WolfSslTcpConMgr, wolfSslTcpConMgr);
     if (tpcb->state == CLOSED || tpcb->state == TIME_WAIT) {
-        socketClose(me);
         RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Error), me);
     }
 
@@ -395,14 +421,14 @@ static err_t tcp_connected_callback(void *arg, struct tcp_pcb *tpcb, err_t err) 
 
     //  printf("tcp_connected_callback \n");
 
-    WolfSslTcpConMgr * me = (WolfSslTcpConMgr *)arg;
+    (void)arg;
+    WolfSslTcpConMgr * me = RKH_DOWNCAST(WolfSslTcpConMgr, wolfSslTcpConMgr);
     if (err == ERR_OK) {
         printf("TCP connected to %s:%u\n", ipaddr_ntoa(&broker_ip), broker_port);
         rkh_tmr_stop(&me->timer);  // Stop any connection timeout timer
         RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Connected), me);  // Post success event
     } else {
         printf("TCP connection error: %d to %s:%u\n", err, ipaddr_ntoa(&broker_ip), broker_port);
-        socketClose(me);
         RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Error), me);  // Post error event
     }
 
@@ -415,6 +441,7 @@ static err_t lwip_tcp_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_
     if (err != ERR_OK) {
         printf("TCP receive error: %d\n", err);
         if (p != NULL) pbuf_free(p);
+        RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Error), NULL);
         return err;
     }
     if (p != NULL) {
@@ -428,6 +455,8 @@ static err_t lwip_tcp_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_
     } else {
         ssl_ctx->closed = 1;
         printf("TCP connection closed by peer\n");
+        /* the peer closed the connection: the manager must clean up and reconnect */
+        RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Disconnected), NULL);
     }
 
 
@@ -510,6 +539,38 @@ static void socketOpen(WolfSslTcpConMgr *const me) {
 }
 
 
+/*
+ * Delay before the next attempt: min(5 s * 2^n, 60 s) + jitter, with n the number
+ * of consecutive failed attempts (exponent bounded to avoid overflowing the shift).
+ * The jitter (0-2500 ms) is deterministic and different for each device: it is derived
+ * from the MCU unique ID and the attempt number, so devices that lose the broker
+ * together do not retry at the same instant.
+ */
+static uint32_t backoffDelayMs(uint8_t n) {
+
+    uint32_t exp = (n < BACKOFF_MAX_EXP) ? n : BACKOFF_MAX_EXP;
+    uint32_t delay = BACKOFF_BASE_MS << exp;
+    if (delay > BACKOFF_MAX_MS) {
+        delay = BACKOFF_MAX_MS;
+    }
+
+    uint8_t s = (uint8_t)(HAL_GetUIDw0() & 0xFFu) ^ (uint8_t)(HAL_GetUIDw1() & 0xFFu) ^ n;
+    uint32_t jitter = (19u * s + 37u * n) % BACKOFF_JITTER_MOD;
+
+    return delay + jitter;
+}
+
+static void enWaitRetry(WolfSslTcpConMgr *const me) {
+
+    uint32_t delay = backoffDelayMs(me->backoff_count);
+
+    printf("Reconnecting in %lu ms (attempt %u)\n", (unsigned long)delay, (unsigned)me->backoff_count + 1u);
+    if (me->backoff_count < 255u) {
+        me->backoff_count++;
+    }
+    RKH_TMR_ONESHOT(&me->timer, RKH_UPCAST(RKH_SMA_T, me), RKH_TIME_MS(delay));
+}
+
 static void enHandshaking(WolfSslTcpConMgr *const me) {
 
     //  printf("enHandshaking \n");
@@ -545,7 +606,6 @@ static void enHandshaking(WolfSslTcpConMgr *const me) {
             RKH_TMR_ONESHOT(&me->timer, RKH_UPCAST(RKH_SMA_T, me), RKH_TIME_MS(10000));
         } else {
             printf("Initial handshake failed with error: %d\n", err);
-            wolfSSL_free(me->ssl);
             RKH_SMA_POST_FIFO(wolfSslTcpConMgr, RKH_UPCAST(RKH_EVT_T, &e_Error), me);
         }
     }
@@ -556,6 +616,7 @@ static void socketConnected(WolfSslTcpConMgr *const me) {
     //  printf("socketConnected \n");
 
     bsp_netStatus(ConnectedSt);
+    me->backoff_count = 0;  /* connection established: restart the backoff sequence */
     rkh_sma_recall((RKH_SMA_T *)me, &qDefer);
 
     WolfSslTcpSocketConnectedEvt * evt = RKH_ALLOC_EVT(WolfSslTcpSocketConnectedEvt, evNetConnected, me);
@@ -566,35 +627,53 @@ static void socketConnected(WolfSslTcpConMgr *const me) {
 }
 
 /* ............................. Exit actions ............................. */
-static void socketClose(WolfSslTcpConMgr *const me) {
+static void exWaitRetry(WolfSslTcpConMgr *const me) {
+    rkh_tmr_stop(&me->timer);
+}
 
-    // printf("socketClose \n");
+/*
+ * Releases the connection resources. It is idempotent and safe to call
+ * whatever the failure was: the pcb is only touched if lwIP still owns it
+ * (the error callback clears it), the TLS session is freed without sending a
+ * close_notify (the socket may be gone) and the TLS context is kept for the
+ * next attempt.
+ */
+static void connCleanup(WolfSslTcpConMgr *const me) {
 
     rkh_tmr_stop(&me->timer);
 
     if (me->ssl) {
-        wolfSSL_shutdown(me->ssl);
         wolfSSL_free(me->ssl);
         me->ssl = NULL;
     }
     if (me->ssl_ctx) {
-        if (me->ssl_ctx->pbuf) pbuf_free(me->ssl_ctx->pbuf);
-        if (me->ssl_ctx->pcb) tcp_close(me->ssl_ctx->pcb);
+        struct tcp_pcb *pcb = me->ssl_ctx->pcb;
+
+        if (pcb != NULL) {
+            tcp_arg(pcb, NULL);
+            tcp_recv(pcb, NULL);
+            tcp_sent(pcb, NULL);
+            tcp_err(pcb, NULL);
+            tcp_poll(pcb, NULL, 0);
+            if (tcp_close(pcb) != ERR_OK) {
+                tcp_abort(pcb);
+            }
+        }
+        if (me->ssl_ctx->pbuf) {
+            pbuf_free(me->ssl_ctx->pbuf);
+        }
         mem_free(me->ssl_ctx);
         me->ssl_ctx = NULL;
     }
-    if (me->wolf_ctx) {
-        wolfSSL_CTX_free(me->wolf_ctx);
-        me->wolf_ctx = NULL;
-    }
+    me->tpcb = NULL;
 }
 
-static void socketClosed(WolfSslTcpConMgr *const me) {
+/* The connection was lost or could not be established: clean up and tell the MQTT client. */
+static void connLost(WolfSslTcpConMgr *const me, RKH_EVT_T *pe) {
 
-    //  printf("socketClosed \n");
-
+    (void)pe;
+    connCleanup(me);
     bsp_netStatus(DisconnectedSt);
-
     RKH_SMA_POST_FIFO(tcpMqttProt, RKH_UPCAST(RKH_EVT_T, &e_NetDisconnected), me);
 }
 

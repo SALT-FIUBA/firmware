@@ -62,6 +62,7 @@ struct WolfSslTcpConMgr {
     WOLFSSL * ssl;           /* WolfSSL session */
 
     uint8_t handshake_retries;  /* Limit handshake retries */
+    uint8_t backoff_count;      /* consecutive failed connection attempts (backoff exponent) */
 
 };
 /* ......................... Declares active object ........................ */
